@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import math
 
 from lib.pointops.functions import pointops
 
@@ -97,6 +98,95 @@ class TransitionUp(nn.Module):
         return x
 
 
+def generate_2d_grid(num_points, device='cuda'):
+    """
+    Generate 2D grid for FoldingNet decoder
+    Args:
+        num_points: number of points to generate
+        device: device to create tensor on
+    Returns:
+        grid: [num_points, 2] 2D grid coordinates
+    """
+    # Create a square grid and sample points from it
+    grid_size = int(math.sqrt(num_points))
+    actual_points = grid_size * grid_size
+    
+    # Create 2D grid coordinates in range [-1, 1]
+    x = torch.linspace(-1, 1, grid_size, device=device)
+    y = torch.linspace(-1, 1, grid_size, device=device)
+    grid_x, grid_y = torch.meshgrid(x, y, indexing='ij')
+    grid = torch.stack([grid_x.flatten(), grid_y.flatten()], dim=1)  # [grid_size^2, 2]
+    
+    # If we need more points, randomly sample additional points
+    if actual_points < num_points:
+        extra_points = num_points - actual_points
+        extra_grid = torch.rand(extra_points, 2, device=device) * 2 - 1  # Random points in [-1, 1]
+        grid = torch.cat([grid, extra_grid], dim=0)
+    
+    return grid
+
+
+class FoldingLayer(nn.Module):
+    """
+    Folding layer for point cloud reconstruction
+    """
+    def __init__(self, input_dim, hidden_dim, output_dim=3):
+        super(FoldingLayer, self).__init__()
+        self.fc1 = nn.Linear(input_dim, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, hidden_dim)
+        self.fc3 = nn.Linear(hidden_dim, output_dim)
+        self.relu = nn.ReLU(inplace=True)
+        
+    def forward(self, x):
+        x = self.relu(self.fc1(x))
+        x = self.relu(self.fc2(x))
+        x = self.fc3(x)
+        return x
+
+
+class FoldingNetDecoder(nn.Module):
+    """
+    FoldingNet style decoder for point cloud reconstruction
+    """
+    def __init__(self, latent_dim, num_points=2048, hidden_dim=512):
+        super(FoldingNetDecoder, self).__init__()
+        self.num_points = num_points
+        self.latent_dim = latent_dim
+        
+        # First folding layer: 2D grid + latent -> 3D points
+        self.folding1 = FoldingLayer(2 + latent_dim, hidden_dim, 3)
+        
+        # Second folding layer: 3D points + latent -> refined 3D points
+        self.folding2 = FoldingLayer(3 + latent_dim, hidden_dim, 3)
+        
+    def forward(self, latent):
+        """
+        Args:
+            latent: [B, latent_dim] global latent features
+        Returns:
+            reconstructed_points: [B, num_points, 3] reconstructed point cloud
+        """
+        batch_size = latent.shape[0]
+        device = latent.device
+        
+        # Generate 2D grid
+        grid = generate_2d_grid(self.num_points, device)  # [num_points, 2]
+        grid = grid.unsqueeze(0).repeat(batch_size, 1, 1)  # [B, num_points, 2]
+        
+        # Expand latent to match grid size
+        latent_expanded = latent.unsqueeze(1).repeat(1, self.num_points, 1)  # [B, num_points, latent_dim]
+        
+        # First folding: grid + latent -> 3D points
+        fold_input1 = torch.cat([grid, latent_expanded], dim=-1)  # [B, num_points, 2+latent_dim]
+        points1 = self.folding1(fold_input1)  # [B, num_points, 3]
+        
+        # Second folding: 3D points + latent -> refined 3D points
+        fold_input2 = torch.cat([points1, latent_expanded], dim=-1)  # [B, num_points, 3+latent_dim]
+        reconstructed_points = self.folding2(fold_input2)  # [B, num_points, 3]
+        
+        return reconstructed_points
+
+
 class PointTransformerBlock(nn.Module):
     expansion = 1
 
@@ -121,8 +211,21 @@ class PointTransformerBlock(nn.Module):
         return [p, x, o]
 
 
+    
+    # point cloud 점 개수 동일할 때 forward
+    # def forward(self, pxo):
+    #     p, x, o = pxo  # (n, 3), (n, c), (b)
+    #     identity = x
+    #     x = self.relu(self.bn1(self.linear1(x)))
+    #     x = self.relu(self.bn2(self.transformer2([p, x, o])))
+    #     x = self.bn3(self.linear3(x))
+    #     x += identity
+    #     x = self.relu(x)
+    #     return [p, x, o]
+
+
 class PointTransformerSeg(nn.Module):
-    def __init__(self, block, blocks, c=6, k=13):
+    def __init__(self, block, blocks, c=6, k=13, num_points=2048, use_decoder=True):
         super().__init__()
         self.c = c
         self.in_planes, planes = c, [32, 64, 128, 256, 512]
@@ -138,7 +241,21 @@ class PointTransformerSeg(nn.Module):
         self.dec3 = self._make_dec(block, planes[2], 2, share_planes, nsample=nsample[2])  # fusion p4 and p3
         self.dec2 = self._make_dec(block, planes[1], 2, share_planes, nsample=nsample[1])  # fusion p3 and p2
         self.dec1 = self._make_dec(block, planes[0], 2, share_planes, nsample=nsample[0])  # fusion p2 and p1
-        self.cls = nn.Sequential(nn.Linear(planes[0], planes[0]), nn.BatchNorm1d(planes[0]), nn.ReLU(inplace=True), nn.Linear(planes[0], k))
+        # self.cls = nn.Sequential(nn.Linear(planes[0], planes[0]), nn.BatchNorm1d(planes[0]), nn.ReLU(inplace=True), nn.Linear(planes[0], k))  # Removed classification head
+        
+        # FoldingNet decoder for point cloud reconstruction
+        self.use_decoder = use_decoder
+        if use_decoder:
+            # Global feature extraction from encoder output
+            self.global_pool = nn.AdaptiveMaxPool1d(1)
+            self.latent_proj = nn.Linear(planes[0], 512)  # Project to latent space
+            
+            # FoldingNet decoder
+            self.folding_decoder = FoldingNetDecoder(
+                latent_dim=512, 
+                num_points=num_points, 
+                hidden_dim=512
+            )
 
     def _make_enc(self, block, planes, blocks, share_planes=8, stride=1, nsample=16):
         layers = []
@@ -169,10 +286,64 @@ class PointTransformerSeg(nn.Module):
         x3 = self.dec3[1:]([p3, self.dec3[0]([p3, x3, o3], [p4, x4, o4]), o3])[1]
         x2 = self.dec2[1:]([p2, self.dec2[0]([p2, x2, o2], [p3, x3, o3]), o2])[1]
         x1 = self.dec1[1:]([p1, self.dec1[0]([p1, x1, o1], [p2, x2, o2]), o1])[1]
-        x = self.cls(x1)
-        return x
+        
+        if self.use_decoder:
+            # Extract global features from encoder output
+            # x1 shape: [N, planes[0]] where N is total number of points across all batches
+            # We need to handle batch dimension properly
+            batch_size = o0.shape[0]  # Number of batches
+            device = x1.device
+            
+            # Calculate points per batch using offset information
+            points_per_batch = []
+            for i in range(batch_size):
+                if i == 0:
+                    points_per_batch.append(o0[i].item())
+                else:
+                    points_per_batch.append(o0[i].item() - o0[i-1].item())
+            
+            # Use the maximum number of points for padding
+            max_points = max(points_per_batch)
+            
+            # Create batched tensor with proper padding
+            x1_batched = torch.zeros(batch_size, max_points, x1.shape[1], device=device)
+            
+            start_idx = 0
+            for i in range(batch_size):
+                end_idx = start_idx + points_per_batch[i]
+                x1_batched[i, :points_per_batch[i]] = x1[start_idx:end_idx]
+                start_idx = end_idx
+            
+            # Global pooling across points dimension
+            global_features = self.global_pool(x1_batched.transpose(1, 2)).squeeze(-1)  # [B, planes[0]]
+            
+            # Project to latent space
+            latent = self.latent_proj(global_features)  # [B, 512]
+            
+            # Decode to point cloud
+            reconstructed_points = self.folding_decoder(latent)  # [B, num_points, 3]
+            
+            return {
+                'encoder_features': x1,  # [N, planes[0]] - per-point features
+                'global_features': global_features,  # [B, planes[0]] - global features
+                'latent': latent,  # [B, 512] - latent representation
+                'reconstructed_points': reconstructed_points  # [B, num_points, 3] - reconstructed point cloud
+            }
+        else:
+            # Return only encoder features (original behavior)
+            return x1  # Return encoder features (shape: [N, planes[0]])
 
 
 def pointtransformer_seg_repro(**kwargs):
     model = PointTransformerSeg(PointTransformerBlock, [2, 3, 4, 6, 3], **kwargs)
+    return model
+
+
+def pointtransformer_seg_repro_with_decoder(**kwargs):
+    """
+    Point Transformer with FoldingNet decoder for point cloud reconstruction
+    """
+    # Remove use_decoder from kwargs if it exists to avoid duplicate argument
+    kwargs.pop('use_decoder', None)
+    model = PointTransformerSeg(PointTransformerBlock, [2, 3, 4, 6, 3], use_decoder=True, **kwargs)
     return model

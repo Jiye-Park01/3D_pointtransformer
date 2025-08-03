@@ -1,0 +1,56 @@
+DATA:
+  data_name: autoencoder
+  data_root: data/pointcloud_sampling
+  classes: 1  # Autoencoder는 클래스가 필요 없음
+  fea_dim: 3  # xyz만 사용
+  voxel_size: 0.04
+  voxel_max: 80000
+  loop: 30
+
+TRAIN:
+  arch: pointtransformer_seg_repro_with_decoder
+  use_xyz: True
+  sync_bn: False
+  ignore_label: 255
+  train_gpu: [0, 1]
+  workers: 16
+  batch_size: 128  # 실제 배치 사이즈 32가 되도록 설정 (128 ÷ 2 ÷ 2 = 32)
+  batch_size_val: 64  # 검증 배치도 증가
+  base_lr: 0.001  # Autoencoder 학습률
+  epochs: 100
+  start_epoch: 0
+  step_epoch: 30
+  multiplier: 0.1
+  momentum: 0.9
+  weight_decay: 0.0001
+  drop_rate: 0.5
+  manual_seed: 7777
+  print_freq: 1
+  save_freq: 5  # 5 에폭마다 저장 (매 에폭마다 저장하지 않음)
+  save_path: exp/autoencoder/pointtransformer_autoencoder
+  weight:
+  resume:
+  evaluate: True
+  eval_freq: 1
+  loss_type: chamfer  # chamfer, chamfer_hausdorff, mse
+  # Early stopping parameters
+  patience: 7  # Number of epochs to wait for improvement
+  min_delta: 1e-4  # Minimum improvement threshold
+
+Distributed:
+  dist_url: tcp://localhost:8888
+  dist_backend: 'nccl'
+  multiprocessing_distributed: True
+  world_size: 1
+  rank: 0
+
+TEST:
+  test_list: data/pointcloud_sampling/test_list.txt
+  test_list_full: data/pointcloud_sampling/test_list.txt
+  split: val
+  test_gpu: [0]
+  test_workers: 4
+  batch_size_test: 4
+  model_path:
+  save_folder:
+  names_path: data/autoencoder/autoencoder_names.txt 

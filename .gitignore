@@ -15,6 +15,7 @@ point_transformer.egg-info/
 *.so
 .tox/
 .mypy_cache
+/exp/
 **/*.pyc
 point_transformer/data/modelnet40_normal_resampled/
 point_transformer/data/modelnet40_normal_resampled_cache/
@@ -25,3 +26,14 @@ point_transformer/models/test.py
 outputs/
 .vscode
 .DS_Store
+
+# Additional large files
+*.log
+lib/pointops/build/
+*.so
+*.pth
+*.pkl
+*.h5
+*.hdf5
+*.npy
+*.npz
